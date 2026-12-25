@@ -156,6 +156,18 @@ public class ScreenController {
 
     // ------------------------------------------------------------------ 入口
 
+    private static int appUid = -1;
+    private static volatile IBinder client;
+    private static void checkCaller() {
+        if (appUid >= 0 && android.os.Binder.getCallingUid() != appUid)
+            throw new SecurityException("Wrong client uid");
+    }
+
+    private static void quitController() {
+        if (screenState == ScreenState.STATE_SPECIAL) applyPowerMode(false);
+        System.exit(0);
+    }
+
     public static void main(String[] args) {
         if (Looper.getMainLooper() == null) {
             Looper.prepareMainLooper();
@@ -169,6 +181,7 @@ public class ScreenController {
         }
 
         String command = args != null && args.length > 0 ? args[0] : "";
+        if ("--client".equals(command)) appUid = Integer.parseInt(args[1]);
         switch (command) {
             case "--off":
                 System.exit(applyPowerMode(true) ? 0 : 1);
@@ -197,6 +210,9 @@ public class ScreenController {
         }
 
         startWatchdog();
+        if (appUid >= 0) new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (client == null) quitController();
+        }, 30000);
 
         Runtime.getRuntime().addShutdownHook(new Thread() {
             @Override
@@ -216,22 +232,35 @@ public class ScreenController {
 
     private static final class ScreenOffBinder extends IScreenOff.Stub {
         @Override
+        public synchronized void attachClient(IBinder token) throws RemoteException {
+            checkCaller();
+            if (client != null || token == null) return;
+            token.linkToDeath(ScreenController::quitController, 0);
+            client = token;
+        }
+
+        @Override
         public void setPowerMode(boolean turnOff) throws RemoteException {
+            checkCaller();
             applyPowerMode(turnOff);
         }
 
         @Override
         public int getNowScreenState() throws RemoteException {
+            checkCaller();
             return screenState.ordinal();
         }
 
         @Override
         public void updateNowScreenState(boolean isScreenOn) throws RemoteException {
+            checkCaller();
             screenState = isScreenOn ? ScreenState.STATE_ON : ScreenState.STATE_OFF;
         }
 
         @Override
         public void closeAndExit() throws RemoteException {
+            checkCaller();
+            if (screenState == ScreenState.STATE_SPECIAL) applyPowerMode(false);
             if (isBroadcastSent) isBroadcastSent = !removeStickyBroadcast();
             System.out.println("Stop ScreenController Service.\n");
             System.exit(0);

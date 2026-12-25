@@ -54,9 +54,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
-import java.net.Inet4Address;
-import java.net.InetAddress;
-import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.util.Enumeration;
 import java.util.Locale;
@@ -95,6 +92,8 @@ public class MainActivity extends Activity {
             // binder 已经失去活性就不必继续解析
             if (binder == null || !binder.pingBinder()) return;
             iScreenOff = IScreenOff.Stub.asInterface(binder);
+            try { iScreenOff.attachClient(CLIENT); }
+            catch (RemoteException | RuntimeException stale) { iScreenOff = null; return; }
             enableScreenOffFunctions();
         }
     };
@@ -217,42 +216,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showNet() {
-        StringBuilder sb = new StringBuilder();
-        String firstUrl = null;
-        try {
-            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
-            while (interfaces != null && interfaces.hasMoreElements()) {
-                NetworkInterface networkInterface = interfaces.nextElement();
-                if (!networkInterface.isUp() || networkInterface.isLoopback()) continue;
-                Enumeration<InetAddress> addresses = networkInterface.getInetAddresses();
-                while (addresses.hasMoreElements()) {
-                    InetAddress address = addresses.nextElement();
-                    if (address.isLoopbackAddress() || !(address instanceof Inet4Address)) continue;
-                    String url = "http://" + address.getHostAddress() + ":" + GlobalService.port;
-                    if (firstUrl == null) firstUrl = url;
-                    if (sb.length() > 0) sb.append('\n');
-                    sb.append(networkInterface.getName()).append(": ")
-                            .append(address.getHostAddress()).append(':').append(GlobalService.port);
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        TextView textView = findViewById(R.id.title_text);
-        textView.setOnClickListener(null);
-        if (firstUrl != null) {
-            final String url = firstUrl;
-            textView.setText(sb.toString());
-            textView.setOnLongClickListener(v -> {
-                ((ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE))
-                        .setPrimaryClip(ClipData.newPlainText("url", url));
-                Toast.makeText(this, R.string.url_copied, Toast.LENGTH_SHORT).show();
-                return true;
-            });
-        } else {
-            textView.setText(R.string.no_network);
-        }
-    }
 
     private void setButtonsOnclick(boolean isNight, SharedPreferences sp) {
         if (getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE) {
@@ -267,17 +230,15 @@ public class MainActivity extends Activity {
         Switch s5 = findViewById(R.id.s5);
         Switch s6 = findViewById(R.id.s6);
         Switch s7 = findViewById(R.id.s7);
-        Switch s8 = findViewById(R.id.s8);
+        findViewById(R.id.s8).setOnClickListener(v -> manage());
 
-        final String setting = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        s1.setChecked(setting != null && setting.contains(getPackageName()));
+        s1.setChecked(GlobalService.connected());
         s2.setChecked(sp.getBoolean("float", true));
         s3.setChecked(sp.getBoolean("land", false));
         s4.setChecked(!sp.getBoolean("canmove", true));
         s5.setChecked(sp.getBoolean("doubleTap", false));
         s6.setChecked(sp.getBoolean("shake", false));
         s7.setChecked(sp.getBoolean("volume", false));
-        s8.setChecked(sp.getBoolean("net", false));
         s3.setEnabled(s2.isChecked());
         s4.setEnabled(s2.isChecked());
         s5.setEnabled(s2.isChecked());
@@ -293,6 +254,7 @@ public class MainActivity extends Activity {
         sd.setEnabled(s2.isChecked());
 
         s1.setOnCheckedChangeListener((compoundButton, isChecked) -> {
+            if (busy || syncingStatus) return;
             if (!isServiceOK) {
                 compoundButton.setChecked(false);
                 Toast.makeText(MainActivity.this, R.string.active_first, Toast.LENGTH_SHORT).show();
@@ -300,10 +262,10 @@ public class MainActivity extends Activity {
             }
             if (isChecked) {
                 enableAccessibilityService(compoundButton);
-                if (s8.isChecked()) showNet();
             } else {
                 ((TextView) findViewById(R.id.title_text)).setText(R.string.shortcutoff);
-                sendBroadcast(new Intent(GlobalService.ACTION_EXIT));
+                GlobalService.stopLocal();
+                if (configured() && !changeService(false)) manual();
             }
         });
         s2.setOnCheckedChangeListener((compoundButton, b) -> {
@@ -324,14 +286,6 @@ public class MainActivity extends Activity {
             findViewById(R.id.e1).setEnabled(b);
             findViewById(R.id.e2).setEnabled(b);
         });
-        s8.setOnCheckedChangeListener((compoundButton, b) -> {
-            sp.edit().putBoolean("net", b).apply();
-            if (s1.isChecked()) {
-                if (b) handler.postDelayed(this::showNet, 300);
-                else ((TextView) findViewById(R.id.title_text)).setText(R.string.shortcutoff);
-            }
-        });
-        if (s1.isChecked() && s8.isChecked()) handler.postDelayed(this::showNet, 300);
 
         EditText e1 = findViewById(R.id.e1);
         EditText e2 = findViewById(R.id.e2);
@@ -367,7 +321,7 @@ public class MainActivity extends Activity {
             // 统一走无障碍服务的开关屏逻辑：
             // 旧代码直接调 iScreenOff.setPowerMode()，绕过了保活窗口，
             // 结果从这里关屏后手机会按系统休眠超时真正睡死。
-            sendBroadcast(new Intent(GlobalService.ACTION_SCR_OFF).putExtra("state", b));
+            sendBroadcast(new Intent(GlobalService.ACTION_SCR_OFF).setPackage(getPackageName()).putExtra("state", b));
         });
 
         ImageView imageView = findViewById(R.id.iv);
@@ -391,27 +345,116 @@ public class MainActivity extends Activity {
         linearLayout.removeView(scrollView);
     }
 
-    private void enableAccessibilityService(CompoundButton compoundButton) {
-        final String serviceName = new ComponentName(getPackageName(), GlobalService.class.getName()).flattenToString();
-        final String oldSetting = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        if (oldSetting != null && oldSetting.contains(serviceName)) return;
-        final String newSetting = oldSetting == null ? serviceName : serviceName + ":" + oldSetting;
+    private static final IBinder CLIENT = new android.os.Binder();
+    private boolean rootPending;
+    private boolean busy;
+    private boolean syncingStatus;
+    private void updateStatus() {
+        if (busy || isFinishing() || isDestroyed()) return;
+        syncingStatus = true;
+        ((CompoundButton)findViewById(R.id.s1)).setChecked(GlobalService.connected());
+        syncingStatus = false;
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        updateStatus();
+        handler.postDelayed(this::updateStatus, 900);
+    }
+    private boolean configured() {
+        String value = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (value == null) return false;
+        ComponentName self = new ComponentName(this, GlobalService.class);
+        for (String entry : value.split(":"))
+            if (self.equals(ComponentName.unflattenFromString(entry))) return true;
+        return false;
+    }
+
+    private boolean changeService(boolean enable) {
+        String key = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES;
         try {
-            Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
-            Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, newSetting);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                    && !((PowerManager) getSystemService(Service.POWER_SERVICE)).isIgnoringBatteryOptimizations(getPackageName())) {
-                startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+            String value = Settings.Secure.getString(getContentResolver(), key);
+            ComponentName self = new ComponentName(this, GlobalService.class);
+            java.util.List<String> entries = new java.util.ArrayList<>();
+            if (value != null) for (String entry : value.split(":")) {
+                if (!entry.isEmpty() && !self.equals(ComponentName.unflattenFromString(entry)))
+                    entries.add(entry);
             }
-        } catch (Exception e) {
-            compoundButton.setChecked(false);
-            Toast.makeText(MainActivity.this, R.string.mannually_open, Toast.LENGTH_SHORT).show();
-            Bundle bundle = new Bundle();
-            bundle.putString(":settings:fragment_args_key", serviceName);
-            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                    .putExtra(":settings:fragment_args_key", serviceName)
-                    .putExtra(":settings:show_fragment_args", bundle));
-        }
+            if (enable) entries.add(self.flattenToString());
+            if (!Settings.Secure.putString(getContentResolver(), key, android.text.TextUtils.join(":", entries)))
+                return false;
+            if (enable && !Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1))
+                return false;
+            return configured() == enable;
+        } catch (SecurityException denied) { return false; }
+    }
+
+    private void manual() {
+        busy = false;
+        Toast.makeText(this, "请在系统设置中检查息屏运行无障碍服务", Toast.LENGTH_LONG).show();
+        startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+    }
+
+    private void manage() {
+        if (busy) return;
+        new AlertDialog.Builder(this)
+            .setTitle(GlobalService.connected() ? "无障碍已连接" :
+                    (configured() ? "无障碍已勾选，尚未连接" : "无障碍未开启"))
+            .setMessage("修复会重新启用本应用的无障碍服务。彻底退出会关闭它并停止控制器，下次需重新激活。")
+            .setPositiveButton("彻底退出", (d,w) -> shutdown())
+            .setNeutralButton("修复连接", (d,w) -> {
+                if (iScreenOff == null || !iScreenOff.asBinder().pingBinder()) showActivate();
+                else enableAccessibilityService((CompoundButton)findViewById(R.id.s1));
+            }).setNegativeButton("取消", null).show();
+    }
+
+    private void enableAccessibilityService(CompoundButton button) {
+        if (busy) return;
+        busy = true;
+        sp.edit().putBoolean("want_special", false).apply();
+        if (configured() && !changeService(false)) { manual(); return; }
+        reconnect(button, 12);
+    }
+
+    private void reconnect(CompoundButton button, int left) {
+        handler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (GlobalService.connected()) {
+                if (left > 0) reconnect(button, left - 1);
+                else manual();
+                return;
+            }
+            if (!changeService(true)) { manual(); return; }
+            button.setChecked(true);
+            handler.postDelayed(() -> {
+                busy = false;
+                if (!GlobalService.connected()) manual();
+                else Toast.makeText(this, "无障碍已连接", Toast.LENGTH_SHORT).show();
+            }, 3000);
+        }, 300);
+    }
+
+    private void shutdown() {
+        if (busy) return;
+        busy = true;
+        sp.edit().putBoolean("want_special", false).remove("net").apply();
+        final IScreenOff api = iScreenOff;
+        try {
+            if (api != null && api.getNowScreenState() == GlobalService.STATE_SPECIAL)
+                api.setPowerMode(false);
+        } catch (RemoteException ignored) {}
+        GlobalService.stopLocal();
+        if (configured()) changeService(false);
+        try { if (api != null) api.closeAndExit(); }
+        catch (RemoteException ignored) {} // 远端调用 System.exit，检查 Binder 存活状态
+        handler.postDelayed(() -> {
+            busy = false;
+            if (configured() || GlobalService.connected()) { manual(); return; }
+            if (api == null || api.asBinder().pingBinder() || (iScreenOff != null && iScreenOff.asBinder().pingBinder())) {
+                Toast.makeText(this, "未确认控制器已退出，请检查激活状态", Toast.LENGTH_LONG).show();
+                return;
+            }
+            finishAndRemoveTask();
+        }, 1200);
     }
 
     /** 拖动条 + 输入框联动，输入非法时不再崩溃（旧版本会抛 NumberFormatException）。 */
@@ -491,20 +534,9 @@ public class MainActivity extends Activity {
     public void enableScreenOffFunctions() {
         isServiceOK = true;
         Button button = findViewById(R.id.activate_button);
-        button.setText(getString(R.string.all_ok));
-        button.setTextColor(Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? getColor(R.color.right) : 0x00000000);
-        button.setOnClickListener(null);
-        button.setOnLongClickListener(view -> {
-            try {
-                sendBroadcast(new Intent(GlobalService.ACTION_EXIT));
-                if (iScreenOff != null) iScreenOff.closeAndExit();
-            } catch (RemoteException e) {
-                e.printStackTrace();
-            }
-            Toast.makeText(this, R.string.service_closed, Toast.LENGTH_SHORT).show();
-            finish();
-            return false;
-        });
+        button.setText("控制器已连接 · 管理");
+        button.setOnClickListener(v -> manage());
+        button.setOnLongClickListener(v -> { manage(); return true; });
         Switch aSwitch = findViewById(R.id.screenoff_switch);
         aSwitch.setEnabled(true);
         syncSwitchState();
@@ -679,7 +711,14 @@ public class MainActivity extends Activity {
 
     /** root 激活：优先 su -c；部分 su 实现不支持 -c（返回非 0），再用 stdin 喂命令重试一次。 */
     private void activateByRoot(final String command) {
-        runActivate("root", () -> runAsRoot(command));
+        rootPending = true;
+        String apk = getApplicationInfo().sourceDir;
+        if (apk.contains("'")) { showActivateFailure("APK 路径异常"); return; }
+        String start = "pm grant com.tile.screenoff android.permission.WRITE_SECURE_SETTINGS || exit 1; "
+                + "export CLASSPATH='" + apk + "'; "
+                + "nohup app_process /system/bin com.tile.screenoff.ScreenController --client "
+                + android.os.Process.myUid() + " </dev/null >/dev/null 2>&1 &";
+        runActivate("root", () -> runAsRoot(start));
     }
 
     private String runAsRoot(String command) throws Exception {
@@ -792,9 +831,13 @@ public class MainActivity extends Activity {
         }
         Toast.makeText(this, R.string.active_success, Toast.LENGTH_SHORT).show();
         refreshBinder();
+        if (rootPending && !GlobalService.connected())
+            enableAccessibilityService((CompoundButton)findViewById(R.id.s1));
+        rootPending = false;
     }
 
     private void showActivateFailure(String detail) {
+        rootPending = false;
         String message = (detail == null || detail.trim().isEmpty())
                 ? getString(R.string.active_failed_tip) : detail;
         new AlertDialog.Builder(this)

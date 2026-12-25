@@ -37,6 +37,21 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 public class GlobalService extends AccessibilityService implements SharedPreferences.OnSharedPreferenceChangeListener {
+    private static GlobalService active;
+    static boolean connected() { return active != null; }
+    static void stopLocal() {
+        GlobalService s = active;
+        if (s == null) return;
+        s.setWantSpecial(false);
+        s.stopKeepAliveWatch();
+        s.releaseKeepAlive();
+        if (s.listener != null) s.listener.disable();
+        if (Build.VERSION.SDK_INT >= 24) s.disableSelf();
+    }
+    @Override public boolean onUnbind(Intent intent) {
+        if (active == this) active = null;
+        return super.onUnbind(intent);
+    }
 
     private static final String TAG = "ScreenOff";
 
@@ -76,7 +91,7 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
     private PowerManager.WakeLock keepScreenOnLock;
     private boolean keepAliveWatchRunning;
     private SharedPreferences sp;
-    private boolean exist = false, canmove, doubleTap, shake, volume, netControl, onlyLand;
+    private boolean exist = false, canmove, doubleTap, shake, volume, onlyLand;
     private int size, sensity, scrOnKey, scrOffKey;
     private float alphaLevel = 0.9f;
     private int screenWidth, screenHeight;
@@ -94,6 +109,12 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
                 pressed = false;
                 screenOff(true);
             }
+        }
+    };
+
+    private final BroadcastReceiver localReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            myReceiver.onReceive(context, intent);
         }
     };
 
@@ -234,12 +255,6 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         scrOnKey = sharedPreferences.getInt("scrOnKey", 24);
         scrOffKey = sharedPreferences.getInt("scrOffKey", 25);
 
-        boolean newNetControl = sharedPreferences.getBoolean("net", false);
-        if (newNetControl != netControl) {
-            netControl = newNetControl;
-            if (netControl) startServer();
-            else stopServer();
-        }
 
         updateBubbleVisibility();
         floatWindow();
@@ -317,31 +332,31 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         onlyLand = sp.getBoolean("land", false);
         scrOnKey = sp.getInt("scrOnKey", 24);
         scrOffKey = sp.getInt("scrOffKey", 25);
-        netControl = sp.getBoolean("net", false);
 
         view.setOnTouchListener(new BubbleTouchListener());
 
         updateBubbleVisibility();
         floatWindow();
 
-        if (netControl) startServer();
 
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_USER_PRESENT);
-        filter.addAction(ACTION_SCR_OFF);
-        filter.addAction(ACTION_TOGGLE);
         filter.addAction(ACTION_SEND_BINDER);
-        filter.addAction(ACTION_EXIT);
-        // 旧代码在 Android 13+ 上只注册了 sendBinder 一个 action，
-        // 导致电源键、快捷方式、退出指令全部收不到，这里必须整体注册。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        IntentFilter controls = new IntentFilter();
+        controls.addAction(ACTION_SCR_OFF);
+        controls.addAction(ACTION_TOGGLE);
+        String permission = getPackageName() + ".permission.LOCAL_CONTROL";
+        if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(myReceiver, filter, RECEIVER_EXPORTED);
+            registerReceiver(localReceiver, controls, permission, null, RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(myReceiver, filter);
+            registerReceiver(localReceiver, controls, permission, null);
         }
         receiverRegistered = true;
+        active = this;
 
         sp.registerOnSharedPreferenceChangeListener(this);
 
@@ -732,9 +747,11 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
 
     @Override
     public void onDestroy() {
+        if (active == this) active = null;
         handler.removeCallbacksAndMessages(null);
         if (receiverRegistered) {
             try {
+                unregisterReceiver(localReceiver);
                 unregisterReceiver(myReceiver);
             } catch (Exception ignored) {
             }
@@ -750,162 +767,7 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         exist = false;
         if (listener != null) listener.disable();
         if (sp != null) sp.unregisterOnSharedPreferenceChangeListener(this);
-        stopServer();
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- 局域网控制
-
-    public static int port = DEFAULT_PORT;
-    private SimpleTcpServer server;
-
-    private void startServer() {
-        if (server != null) return;
-        for (int i = 0; i < PORT_TRY_COUNT; i++) {
-            int candidate = DEFAULT_PORT + i;
-            SimpleTcpServer s = new SimpleTcpServer(this::handleRequest, candidate);
-            if (s.start()) {
-                server = s;
-                port = s.getPort();
-                Log.i(TAG, "http server started on " + port);
-                return;
-            }
-        }
-        Log.w(TAG, "no free port for http server");
-        handler.post(() -> Toast.makeText(GlobalService.this, R.string.net_failed, Toast.LENGTH_SHORT).show());
-    }
-
-    private void stopServer() {
-        SimpleTcpServer s = server;
-        server = null;
-        if (s != null) s.stop();
-    }
-
-    private byte[] handleRequest(byte[] raw) {
-        HttpRequest request = HttpRequestParser.parse(raw);
-        if (request == null) return Http.plain(400, "bad request");
-
-        String path = request.getPath();
-        if (path == null || path.isEmpty()) path = "/";
-
-        switch (path) {
-            case "/":
-            case "/index.html":
-                return Http.html(200, buildIndexHtml());
-            case "/favicon.ico": {
-                byte[] png = loadBinary("favicon.png");
-                return png == null ? Http.plain(404, "not found") : Http.png(png);
-            }
-            case "/state":
-                return Http.json(200, stateJson());
-            case "/health":
-                return Http.plain(200, "ok");
-            case "/1":
-            case "/screen/on":
-                return actionResponse(false);
-            case "/2":
-            case "/screen/off":
-                return actionResponse(true);
-            default:
-                return Http.html(404, build404Html());
-        }
-    }
-
-    private byte[] actionResponse(boolean off) {
-        boolean ok = requestPowerMode(off);
-        return Http.json(ok ? 200 : 503,
-                "{\"ok\":" + ok + ",\"state\":" + nowState() + "}");
-    }
-
-    private boolean requestPowerMode(boolean off) {
-        IScreenOff api = iScreenOff;
-        if (api == null) return false;
-        screenOff(off);
-        return true;
-    }
-
-    private int nowState() {
-        IScreenOff api = iScreenOff;
-        if (api == null) return -1;
-        try {
-            return api.getNowScreenState();
-        } catch (RemoteException e) {
-            onBinderLost();
-            return -1;
-        }
-    }
-
-    private String stateJson() {
-        int state = nowState();
-        String label;
-        switch (state) {
-            case STATE_OFF:
-                label = "息屏";
-                break;
-            case STATE_ON:
-                label = "亮屏";
-                break;
-            case STATE_SPECIAL:
-                label = "息屏运行";
-                break;
-            default:
-                label = "未连接";
-                break;
-        }
-        return "{\"state\":" + state + ",\"label\":\"" + label + "\"}";
-    }
-
-    private static final int BUFFER_SIZE = 8 * 1024;
-    private byte[] indexHtmlCache;
-    private byte[] notFoundHtmlCache;
-
-    private byte[] buildIndexHtml() {
-        if (indexHtmlCache == null) {
-            byte[] raw = loadBinary("index.html");
-            if (raw == null) return Http.plain(500, "index.html missing");
-            indexHtmlCache = raw;
-        }
-        String html = new String(indexHtmlCache, StandardCharsets.UTF_8)
-                .replace("{{brand}}", Build.BRAND)
-                .replace("{{device}}", Build.MODEL + " · Android " + Build.VERSION.RELEASE)
-                .replace("{{state}}", stateJsonLabel())
-                .replace("{{version}}", BuildConfig.VERSION_NAME);
-        return html.getBytes(StandardCharsets.UTF_8);
-    }
-
-    private String stateJsonLabel() {
-        switch (nowState()) {
-            case STATE_OFF:
-                return "息屏";
-            case STATE_ON:
-                return "亮屏";
-            case STATE_SPECIAL:
-                return "息屏运行";
-            default:
-                return "未连接";
-        }
-    }
-
-    private byte[] build404Html() {
-        if (notFoundHtmlCache == null) {
-            byte[] raw = loadBinary("404.html");
-            notFoundHtmlCache = raw == null ? "404".getBytes(StandardCharsets.UTF_8) : raw;
-        }
-        return notFoundHtmlCache;
-    }
-
-    private byte[] loadBinary(String fileName) {
-        try (InputStream is = getAssets().open(fileName)) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream(BUFFER_SIZE);
-            byte[] chunk = new byte[BUFFER_SIZE];
-            int len;
-            while ((len = is.read(chunk)) > 0) {
-                out.write(chunk, 0, len);
-            }
-            return out.toByteArray();
-        } catch (IOException e) {
-            Log.w(TAG, "load asset failed: " + fileName, e);
-            return null;
-        }
-    }
 }

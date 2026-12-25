@@ -130,11 +130,11 @@
                         android:layout_height="wrap_content"
                         android:text="@string/key_control"   />
 
-                    <Switch
+                    <Button
                         android:id="@+id/s8"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="@string/net_ctl" />
+                        android:text="服务管理 / 彻底退出" />
 
                     <LinearLayout
                         android:layout_width="match_parent"

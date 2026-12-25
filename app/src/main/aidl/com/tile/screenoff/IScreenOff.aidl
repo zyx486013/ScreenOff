@@ -9,5 +9,6 @@ interface IScreenOff {
     int getNowScreenState();
 
     void closeAndExit();
+    void attachClient(IBinder token);
 
 }
