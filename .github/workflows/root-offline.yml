@@ -21,7 +21,7 @@ jobs:
       - run: gradle --no-daemon :app:assembleRelease
       - name: Verify signed offline APK
         run: |
-          cp app/build/outputs/apk/release/app-release.apk ScreenOff-v28-root-offline.apk
+          cp app/build/outputs/apk/release/app-release.apk ScreenOff-v27-root-offline.apk
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$tools/apksigner" verify --verbose ScreenOff*.apk
           "$tools/aapt" dump permissions ScreenOff*.apk > permissions.txt
@@ -30,7 +30,7 @@ jobs:
           sha256sum ScreenOff*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: ScreenOff-v28-root-offline
+          name: ScreenOff-v27-root-offline
           path: ScreenOff*.apk
   launch:
     needs: apk
@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ScreenOff-v28-root-offline
+          name: ScreenOff-v27-root-offline
       - name: Enable KVM
         run: sudo chmod 666 /dev/kvm
       - name: Cold launch twice
@@ -49,7 +49,7 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: |
-            adb install ScreenOff-v28-root-offline.apk
+            adb install ScreenOff-v27-root-offline.apk
             adb shell am start -W -S -n com.tile.screenoff/.MainActivity
             sleep 4
             adb shell dumpsys activity activities | grep -E 'ResumedActivity.*com.tile.screenoff/.MainActivity|topResumedActivity.*com.tile.screenoff/.MainActivity'
@@ -58,3 +58,24 @@ jobs:
             adb shell dumpsys activity activities | grep -E 'ResumedActivity.*com.tile.screenoff/.MainActivity|topResumedActivity.*com.tile.screenoff/.MainActivity'
             adb shell uiautomator dump /sdcard/window.xml
             adb shell cat /sdcard/window.xml | grep -o 'package="com.tile.screenoff"'
+
+  publish:
+    if: github.ref == 'refs/heads/root-offline-v27' && github.event_name == 'push'
+    needs: launch
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ScreenOff-v27-root-offline
+      - name: Publish tested APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if gh release view v27 >/dev/null 2>&1; then echo 'v27 already published'; exit 0; fi
+          apk=ScreenOff-v27-root-offline.apk
+          sha256sum "$apk" > SHA256SUMS.txt
+          gh release create v27 "$apk" SHA256SUMS.txt --target "$GITHUB_SHA" --title 'ScreenOff v27 · Root 离线版' --notes '基于 v26，含启动闪退修复。移除 HTTP 控制和联网权限，新增无障碍连接修复、彻底退出和 Root 控制器进程清理。通过 Android 14 模拟器首次启动及强制停止后启动测试。MIUI Root 功能需真机验证。采用构建时生成的测试签名，已装其他签名版本请先卸载，卸载会清除应用配置。'
