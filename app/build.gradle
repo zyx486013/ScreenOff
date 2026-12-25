@@ -15,8 +15,8 @@ android {
         applicationId "com.tile.screenoff"
         minSdk 21
         targetSdk 35
-        versionCode 27
-        versionName "27-root-offline"
+        versionCode 28
+        versionName "28-root-offline"
         multiDexEnabled false
     }
 

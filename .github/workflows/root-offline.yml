@@ -21,7 +21,7 @@ jobs:
       - run: gradle --no-daemon :app:assembleRelease
       - name: Verify signed offline APK
         run: |
-          cp app/build/outputs/apk/release/app-release.apk ScreenOff-v27-root-offline.apk
+          cp app/build/outputs/apk/release/app-release.apk ScreenOff-v28-root-offline.apk
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$tools/apksigner" verify --verbose ScreenOff*.apk
           "$tools/aapt" dump permissions ScreenOff*.apk > permissions.txt
@@ -30,5 +30,31 @@ jobs:
           sha256sum ScreenOff*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: ScreenOff-v27-root-offline
+          name: ScreenOff-v28-root-offline
           path: ScreenOff*.apk
+  launch:
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ScreenOff-v28-root-offline
+      - name: Enable KVM
+        run: sudo chmod 666 /dev/kvm
+      - name: Cold launch twice
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          disable-animations: true
+          script: |
+            adb install ScreenOff-v28-root-offline.apk
+            adb shell am start -W -S -n com.tile.screenoff/.MainActivity
+            sleep 4
+            adb shell dumpsys activity activities | grep -E 'ResumedActivity.*com.tile.screenoff/.MainActivity|topResumedActivity.*com.tile.screenoff/.MainActivity'
+            adb shell am start -W -S -n com.tile.screenoff/.MainActivity
+            sleep 4
+            adb shell dumpsys activity activities | grep -E 'ResumedActivity.*com.tile.screenoff/.MainActivity|topResumedActivity.*com.tile.screenoff/.MainActivity'
+            adb shell uiautomator dump /sdcard/window.xml
+            adb shell cat /sdcard/window.xml | grep -o 'package="com.tile.screenoff"'

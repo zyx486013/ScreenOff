@@ -224,6 +224,7 @@ public class MainActivity extends Activity {
         }
         LinearLayout linearLayout = findViewById(R.id.ll);
         Switch s1 = findViewById(R.id.s1);
+        globalSwitch = s1; // The settings panel is detached while collapsed.
         Switch s2 = findViewById(R.id.s2);
         Switch s3 = findViewById(R.id.s3);
         Switch s4 = findViewById(R.id.s4);
@@ -347,12 +348,13 @@ public class MainActivity extends Activity {
 
     private static final IBinder CLIENT = new android.os.Binder();
     private boolean rootPending;
+    private Switch globalSwitch;
     private boolean busy;
     private boolean syncingStatus;
     private void updateStatus() {
         if (busy || isFinishing() || isDestroyed()) return;
         syncingStatus = true;
-        ((CompoundButton)findViewById(R.id.s1)).setChecked(GlobalService.connected());
+        globalSwitch.setChecked(GlobalService.connected());
         syncingStatus = false;
     }
     @Override protected void onResume() {
@@ -403,7 +405,7 @@ public class MainActivity extends Activity {
             .setPositiveButton("彻底退出", (d,w) -> shutdown())
             .setNeutralButton("修复连接", (d,w) -> {
                 if (iScreenOff == null || !iScreenOff.asBinder().pingBinder()) showActivate();
-                else enableAccessibilityService((CompoundButton)findViewById(R.id.s1));
+                else enableAccessibilityServiceglobalSwitch;
             }).setNegativeButton("取消", null).show();
     }
 
@@ -832,7 +834,7 @@ public class MainActivity extends Activity {
         Toast.makeText(this, R.string.active_success, Toast.LENGTH_SHORT).show();
         refreshBinder();
         if (rootPending && !GlobalService.connected())
-            enableAccessibilityService((CompoundButton)findViewById(R.id.s1));
+            enableAccessibilityServiceglobalSwitch;
         rootPending = false;
     }
 
