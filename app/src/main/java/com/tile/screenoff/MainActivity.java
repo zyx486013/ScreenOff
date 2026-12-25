@@ -405,7 +405,7 @@ public class MainActivity extends Activity {
             .setPositiveButton("彻底退出", (d,w) -> shutdown())
             .setNeutralButton("修复连接", (d,w) -> {
                 if (iScreenOff == null || !iScreenOff.asBinder().pingBinder()) showActivate();
-                else enableAccessibilityServiceglobalSwitch;
+                else enableAccessibilityService(globalSwitch);
             }).setNegativeButton("取消", null).show();
     }
 
@@ -834,7 +834,7 @@ public class MainActivity extends Activity {
         Toast.makeText(this, R.string.active_success, Toast.LENGTH_SHORT).show();
         refreshBinder();
         if (rootPending && !GlobalService.connected())
-            enableAccessibilityServiceglobalSwitch;
+            enableAccessibilityService(globalSwitch);
         rootPending = false;
     }
 
