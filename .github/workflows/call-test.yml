@@ -1,0 +1,62 @@
+name: Call controls test APK
+on:
+  push:
+    branches: [fix/call-keys-power]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle --no-daemon :app:assembleRelease
+      - name: Verify signed offline APK
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk ScreenOff-v30-test-root-offline.apk
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" verify --verbose ScreenOff*.apk
+          "$tools/aapt" dump permissions ScreenOff*.apk > permissions.txt
+          cat permissions.txt
+          if grep -q android.permission.INTERNET permissions.txt; then exit 1; fi
+          sha256sum ScreenOff*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenOff-v30-test-root-offline
+          path: ScreenOff*.apk
+  launch:
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ScreenOff-v30-test-root-offline
+      - name: Enable KVM
+        run: sudo chmod 666 /dev/kvm
+      - name: Cold launches and call controls
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          disable-animations: true
+          script: |
+            adb install ScreenOff-v30-test-root-offline.apk
+            adb shell am start -W -S -n com.tile.screenoff/.MainActivity
+            sleep 4
+            adb shell dumpsys activity activities | grep -E 'ResumedActivity.*com.tile.screenoff/.MainActivity|topResumedActivity.*com.tile.screenoff/.MainActivity'
+            adb shell am start -W -S -n com.tile.screenoff/.MainActivity
+            sleep 4
+            adb shell dumpsys activity activities | grep -E 'ResumedActivity.*com.tile.screenoff/.MainActivity|topResumedActivity.*com.tile.screenoff/.MainActivity'
+            adb shell uiautomator dump /sdcard/window.xml
+            adb shell cat /sdcard/window.xml | grep -o 'package="com.tile.screenoff"'
+            bash tests/call-smoke.sh

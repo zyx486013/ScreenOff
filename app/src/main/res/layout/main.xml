@@ -130,6 +130,19 @@
                         android:layout_height="wrap_content"
                         android:text="@string/key_control"   />
 
+                    <Switch
+                        android:id="@+id/call_wake"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="来电自动亮屏" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="6dp"
+                        android:text="需电话权限，仅检测通话状态。响铃和通话时暂停按键控制，挂断后恢复。"
+                        android:textSize="12sp" />
+
                     <Button
                         android:id="@+id/s8"
                         android:layout_width="match_parent"

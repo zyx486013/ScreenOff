@@ -42,13 +42,15 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
     static void stopLocal() {
         GlobalService s = active;
         if (s == null) return;
+        s.calls.stop();
+        s.leaveSpecial();
         s.setWantSpecial(false);
-        s.stopKeepAliveWatch();
-        s.releaseKeepAlive();
-        if (s.listener != null) s.listener.disable();
+        s.clearKeepAlive();
         if (Build.VERSION.SDK_INT >= 24) s.disableSelf();
     }
     @Override public boolean onUnbind(Intent intent) {
+        calls.stop();
+        clearKeepAlive();
         if (active == this) active = null;
         return super.onUnbind(intent);
     }
@@ -68,16 +70,8 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
     private static final int LONG_PRESS_MS = 400;
     private static final int DOUBLE_TAP_MS = 400;
     private static final int MOVE_SLOP_PX = 4;
-    private static final int DEFAULT_PORT = 20000;
-    private static final int PORT_TRY_COUNT = 10;
-
-    /**
-     * 保活自检间隔。
-     * 息屏运行期间，系统（尤其是国产 ROM 的省电策略）随时可能回收我们的 overlay 窗口，
-     * 窗口一掉 FLAG_KEEP_SCREEN_ON 就失效，系统会按「休眠超时」真正睡死。
-     * 所以必须周期性检查并重建。
-     */
-    private static final long KEEPALIVE_CHECK_MS = 15000L;
+    // One fallback timer, only while the user is running with the panel off.
+    private static final long KEEPALIVE_CHECK_MS = 60_000L;
 
     /** 记录用户「想要」处于息屏运行状态，无障碍服务被回收重启后据此自动恢复。 */
     private static final String KEY_WANT_SPECIAL = "want_special";
@@ -100,7 +94,49 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
     private boolean receiverRegistered = false;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final CallMonitor calls = new CallMonitor(this, handler, this::onCallStarted);
+    private IBinder.DeathRecipient deathRecipient;
     private boolean pressed = false;
+
+    static boolean inCall() { return active != null && active.calls.busy(); }
+
+    static void refreshCallMonitor() {
+        if (active != null) active.calls.update(active.sp.getBoolean(CallMonitor.PREF, true));
+    }
+
+    private void onCallStarted() {
+        pressed = false;
+        handler.removeCallbacks(longPressAction);
+        // Clear the persisted restore request even when the controller is reconnecting.
+        leaveSpecial();
+        setWantSpecial(false);
+        clearKeepAlive();
+    }
+
+    private void leaveSpecial() {
+        IScreenOff api = iScreenOff;
+        if (api == null) return;
+        try {
+            int state = api.getNowScreenState();
+            if (state == STATE_SPECIAL || (state == STATE_ON && sp.getBoolean(KEY_WANT_SPECIAL, false))) {
+                if (isInteractive()) {
+                    api.setPowerMode(false);
+                    rememberState(STATE_ON);
+                } else {
+                    api.updateNowScreenState(false);
+                    rememberState(STATE_OFF);
+                }
+            }
+        } catch (RemoteException e) {
+            onBinderLost();
+        }
+    }
+
+    private void clearKeepAlive() {
+        stopKeepAliveWatch();
+        releaseKeepAlive();
+        if (listener != null) listener.disable();
+    }
 
     private final Runnable longPressAction = new Runnable() {
         @Override
@@ -129,12 +165,23 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
                     if (container == null) break;
                     IBinder binder = container.getBinder();
                     if (binder == null || !binder.pingBinder()) break;
+                    unlinkController();
+                    deathRecipient = () -> handler.post(() -> {
+                        if (iScreenOff != null && iScreenOff.asBinder() == binder) onBinderLost();
+                    });
+                    try {
+                        binder.linkToDeath(deathRecipient, 0);
+                    } catch (RemoteException dead) {
+                        onBinderLost();
+                        break;
+                    }
                     iScreenOff = IScreenOff.Stub.asInterface(binder);
                     // 服务重新连上后把悬浮球恢复到正确状态
                     if (exist) windowManager.updateViewLayout(view, params);
                     // 控制器进程可能重启过（内存里的状态会回到 STATE_ON），
                     // 只要用户之前要的是「息屏运行」，这里重新下发一次，保证状态机一致。
-                    restoreIfWanted();
+                    if (calls.busy()) onCallStarted();
+                    else restoreIfWanted();
                     break;
                 }
                 case Intent.ACTION_SCREEN_OFF: {
@@ -152,7 +199,7 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
                     //                            （国产 ROM 省电清理、锁屏切换都会触发）。
                     //                            此时绝对不能撤保活，必须立刻重建，否则接着就真睡死。
                     //   isInteractive()==false → 用户按了电源键 / 系统真的休眠，应当老实退出息屏运行。
-                    if (now == STATE_SPECIAL && isInteractive()) {
+                    if (now == STATE_SPECIAL && isInteractive() && !calls.busy()) {
                         rememberState(STATE_SPECIAL);
                         // 状态仍是息屏运行，说明用户要的就是这个，标记也要对齐，
                         // 否则心跳会因为 want_special=false 直接退出，失去自愈能力。
@@ -171,9 +218,7 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
                     }
                     rememberState(STATE_OFF);
                     setWantSpecial(false);
-                    releaseKeepAlive();
-                    stopKeepAliveWatch();
-                    if (shake) listener.disable();
+                    clearKeepAlive();
                     break;
                 }
                 case Intent.ACTION_SCREEN_ON:
@@ -182,6 +227,7 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
                     if (api == null) break;
                     try {
                         if (api.getNowScreenState() == STATE_SPECIAL) {
+                            if (calls.busy()) { onCallStarted(); break; }
                             // 息屏运行中：SurfaceControl 层屏幕仍是关的，
                             // 这里收到亮屏广播不要破坏状态机，只补一次保活。
                             ensureKeepAlive();
@@ -238,7 +284,8 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
 
     @Override
     public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, String key) {
-        if (key == null) return;
+        if (key == null || KEY_WANT_SPECIAL.equals(key)) return;
+        if (CallMonitor.PREF.equals(key)) { refreshCallMonitor(); return; }
         if (key.startsWith("x") || key.startsWith("y")) return;
 
         onlyLand = sharedPreferences.getBoolean("land", false);
@@ -250,6 +297,10 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         canmove = sharedPreferences.getBoolean("canmove", true);
         doubleTap = sharedPreferences.getBoolean("doubleTap", false);
         shake = sharedPreferences.getBoolean("shake", false);
+        if ("shake".equals(key)) {
+            if (shake && keepAliveWatchRunning) listener.enable();
+            else listener.disable();
+        }
         sensity = sharedPreferences.getInt("sensity", 10);
         volume = sharedPreferences.getBoolean("volume", false);
         scrOnKey = sharedPreferences.getInt("scrOnKey", 24);
@@ -357,6 +408,7 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         }
         receiverRegistered = true;
         active = this;
+        refreshCallMonitor();
 
         sp.registerOnSharedPreferenceChangeListener(this);
 
@@ -460,6 +512,7 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         if (windowManager == null || keepAliveView == null) return;
         // 先拿唤醒锁：即使悬浮窗被 ROM 拒绝/回收，也不会按超时休眠锁屏
         acquireKeepScreenLock();
+        if (shake) listener.enable();
         try {
             if (keepAliveView.getParent() == null) {
                 if (keepAliveAttached) {
@@ -539,25 +592,30 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         }
     }
 
-    /** 心跳：只要用户还要「息屏运行」，就周期性确认保活窗口活着。 */
+    // Reassert the panel mode on the same main thread as the call receiver.
+    // No independent root timer can turn it off after an incoming call.
     private final Runnable keepAliveCheck = new Runnable() {
-        @Override
-        public void run() {
-            // 正在跑的时候置位，避免下面的 restoreIfWanted() 再排一次，造成心跳翻倍
-            keepAliveWatchRunning = true;
-            boolean want = sp != null && sp.getBoolean(KEY_WANT_SPECIAL, false);
-            if (!want) {
-                keepAliveWatchRunning = false;
-                return; // 用户已退出，停止排队
+        @Override public void run() {
+            keepAliveWatchRunning = false;
+            IScreenOff api = iScreenOff;
+            if (api == null || calls.busy() || !sp.getBoolean(KEY_WANT_SPECIAL, false)) {
+                clearKeepAlive();
+                return;
             }
-            if (isSpecialState()) {
+            try {
+                if (!isInteractive() || api.getNowScreenState() == STATE_OFF) {
+                    api.updateNowScreenState(false);
+                    rememberState(STATE_OFF);
+                    setWantSpecial(false);
+                    clearKeepAlive();
+                    return;
+                }
+                api.setPowerMode(true);
                 ensureKeepAlive();
-            } else if (iScreenOff != null) {
-                // 状态被意外重置（控制器重启、系统唤醒等），重新拉回息屏运行
-                restoreIfWanted();
+                startKeepAliveWatch();
+            } catch (RemoteException e) {
+                onBinderLost();
             }
-            handler.removeCallbacks(this);
-            handler.postDelayed(this, KEEPALIVE_CHECK_MS);
         }
     };
 
@@ -595,7 +653,12 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
 
     /** 用户之前要求「息屏运行」，但服务/控制器重连过，就把状态重新拉回来。 */
     private void restoreIfWanted() {
-        if (sp == null || !sp.getBoolean(KEY_WANT_SPECIAL, false)) return;
+        if (calls.busy() || sp == null || !sp.getBoolean(KEY_WANT_SPECIAL, false)) return;
+        if (!isInteractive()) {
+            setWantSpecial(false);
+            clearKeepAlive();
+            return;
+        }
         if (iScreenOff == null) return; // 等粘性广播把 Binder 送过来再恢复
         if (isSpecialState()) {
             ensureKeepAlive();
@@ -610,6 +673,7 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
     }
 
     void screenOff(boolean off) {
+        if (off && calls.busy()) return;
         IScreenOff api = iScreenOff;
         if (api == null) {
             handler.post(() -> Toast.makeText(GlobalService.this, R.string.binder_lost, Toast.LENGTH_SHORT).show());
@@ -632,22 +696,18 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
                 setWantSpecial(true);
                 ensureKeepAlive();
                 startKeepAliveWatch();
-                if (shake) listener.enable();
             } else {
                 if (now == STATE_ON) {
                     // 本来就是亮的，顺手把可能残留的保活撤掉
                     rememberState(STATE_ON);
                     setWantSpecial(false);
-                    releaseKeepAlive();
-                    stopKeepAliveWatch();
+                    clearKeepAlive();
                     return;
                 }
                 api.setPowerMode(false);
                 rememberState(STATE_ON);
                 setWantSpecial(false);
-                releaseKeepAlive();
-                stopKeepAliveWatch();
-                if (shake) listener.disable();
+                clearKeepAlive();
             }
         } catch (RemoteException e) {
             onBinderLost();
@@ -669,19 +729,37 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         }
     }
 
-    private void onBinderLost() {
+    private void unlinkController() {
+        if (iScreenOff != null && deathRecipient != null) {
+            try { iScreenOff.asBinder().unlinkToDeath(deathRecipient, 0); }
+            catch (java.util.NoSuchElementException ignored) {}
+        }
+        deathRecipient = null;
         iScreenOff = null;
+    }
+
+    private void onBinderLost() {
+        unlinkController();
+        clearKeepAlive();
         handler.post(() -> Toast.makeText(GlobalService.this, R.string.binder_lost, Toast.LENGTH_SHORT).show());
     }
 
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
-        if (!volume || event.getAction() == KeyEvent.ACTION_UP) return super.onKeyEvent(event);
+        if (!volume || event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0)
+            return super.onKeyEvent(event);
+        final int keycode = event.getKeyCode();
+        if ((keycode != scrOffKey && keycode != scrOnKey) || calls.busyForKey())
+            return super.onKeyEvent(event);
         IScreenOff api = iScreenOff;
         if (api == null) return super.onKeyEvent(event);
         try {
-            final int keycode = event.getKeyCode();
-            final int nowState = api.getNowScreenState();
+            int nowState = api.getNowScreenState();
+            // Some ROMs omit SCREEN_ON after the proximity sensor or dialer takes over.
+            if (nowState == STATE_OFF && isInteractive()) {
+                api.updateNowScreenState(true);
+                nowState = STATE_ON;
+            }
             if (keycode == scrOffKey && nowState == STATE_ON) {
                 screenOff(true);
                 return true;
@@ -748,6 +826,8 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
     @Override
     public void onDestroy() {
         if (active == this) active = null;
+        calls.stop();
+        unlinkController();
         handler.removeCallbacksAndMessages(null);
         if (receiverRegistered) {
             try {

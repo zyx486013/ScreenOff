@@ -25,7 +25,6 @@ public class ScreenController {
 
     private static final String TAG = "ScreenOff";
     private static final String ACTION_SEND_BINDER = "intent.screenoff.sendBinder";
-    private static final long WATCHDOG_INTERVAL_MS = 20000L;
 
     public enum ScreenState {
         STATE_OFF, STATE_ON, STATE_SPECIAL
@@ -120,7 +119,7 @@ public class ScreenController {
     }
 
     /** 直接应用一次开关屏（供命令行与 Binder 共用）。 */
-    private static boolean applyPowerMode(boolean turnOff) {
+    private static synchronized boolean applyPowerMode(boolean turnOff) {
         IBinder token = getDisplayToken();
         if (token == null) {
             System.err.println("Could not get display token.");
@@ -133,25 +132,6 @@ public class ScreenController {
         if (!setDisplayPowerMode(token, turnOff ? POWER_MODE_OFF : POWER_MODE_NORMAL)) return false;
         screenState = turnOff ? ScreenState.STATE_SPECIAL : ScreenState.STATE_ON;
         return true;
-    }
-
-    /**
-     * 看门狗：息屏运行期间周期性重申 POWER_MODE_OFF。
-     * 系统（通知唤醒、DPC 重新评估、厂商策略）可能把 display 又点亮，
-     * 只靠一次性下发会出现「过一会儿屏幕自己亮/自己灭」的抖动。
-     */
-    private static void startWatchdog() {
-        final Handler handler = new Handler(Looper.getMainLooper());
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (screenState == ScreenState.STATE_SPECIAL) {
-                    IBinder token = getDisplayToken();
-                    if (token != null) setDisplayPowerMode(token, POWER_MODE_OFF);
-                }
-                handler.postDelayed(this, WATCHDOG_INTERVAL_MS);
-            }
-        }, WATCHDOG_INTERVAL_MS);
     }
 
     // ------------------------------------------------------------------ 入口
@@ -209,7 +189,6 @@ public class ScreenController {
             return;
         }
 
-        startWatchdog();
         if (appUid >= 0) new Handler(Looper.getMainLooper()).postDelayed(() -> {
             if (client == null) quitController();
         }, 30000);
@@ -254,7 +233,9 @@ public class ScreenController {
         @Override
         public void updateNowScreenState(boolean isScreenOn) throws RemoteException {
             checkCaller();
-            screenState = isScreenOn ? ScreenState.STATE_ON : ScreenState.STATE_OFF;
+            synchronized (ScreenController.class) {
+                screenState = isScreenOn ? ScreenState.STATE_ON : ScreenState.STATE_OFF;
+            }
         }
 
         @Override

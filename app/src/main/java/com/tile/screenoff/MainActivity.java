@@ -231,6 +231,15 @@ public class MainActivity extends Activity {
         Switch s5 = findViewById(R.id.s5);
         Switch s6 = findViewById(R.id.s6);
         Switch s7 = findViewById(R.id.s7);
+        callWake = findViewById(R.id.call_wake);
+        callWake.setOnClickListener(v -> {
+            if (callWake.isChecked() && !CallMonitor.permitted(this) && Build.VERSION.SDK_INT >= 23) {
+                callWake.setChecked(false);
+                requestPermissions(new String[]{android.Manifest.permission.READ_PHONE_STATE}, REQUEST_CALL_STATE);
+                return;
+            }
+            sp.edit().putBoolean(CallMonitor.PREF, callWake.isChecked()).apply();
+        });
         findViewById(R.id.s8).setOnClickListener(v -> manage());
 
         s1.setChecked(GlobalService.connected());
@@ -319,6 +328,7 @@ public class MainActivity extends Activity {
         Switch aSwitch = findViewById(R.id.screenoff_switch);
         aSwitch.setOnCheckedChangeListener((compoundButton, b) -> {
             if (!isServiceOK || updatingSwitch) return;
+            if (b && GlobalService.inCall()) { syncSwitchState(); return; }
             // 统一走无障碍服务的开关屏逻辑：
             // 旧代码直接调 iScreenOff.setPowerMode()，绕过了保活窗口，
             // 结果从这里关屏后手机会按系统休眠超时真正睡死。
@@ -348,7 +358,10 @@ public class MainActivity extends Activity {
 
     private static final IBinder CLIENT = new android.os.Binder();
     private boolean rootPending;
-    private Switch globalSwitch;
+    private Switch globalSwitch, callWake;
+    private static final int REQUEST_CALL_STATE = 81;
+    private final SharedPreferences.OnSharedPreferenceChangeListener screenListener =
+            (prefs, key) -> { if ("last".equals(key)) syncSwitchState(); };
     private boolean busy;
     private boolean syncingStatus;
     private void updateStatus() {
@@ -359,9 +372,34 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume() {
         super.onResume();
+        getSharedPreferences("state", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(screenListener);
+        syncSwitchState();
+        syncCallWake();
         updateStatus();
         handler.postDelayed(this::updateStatus, 900);
     }
+
+    @Override protected void onPause() {
+        getSharedPreferences("state", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(screenListener);
+        super.onPause();
+    }
+
+    private void syncCallWake() {
+        callWake.setChecked(sp.getBoolean(CallMonitor.PREF, true) && CallMonitor.permitted(this));
+        GlobalService.refreshCallMonitor();
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request != REQUEST_CALL_STATE) return;
+        if (CallMonitor.permitted(this)) {
+            sp.edit().putBoolean(CallMonitor.PREF, true).apply();
+        } else {
+            Toast.makeText(this, "未开启来电亮屏，可在系统设置中允许电话权限", Toast.LENGTH_LONG).show();
+        }
+        syncCallWake();
+    }
+
     private boolean configured() {
         String value = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
         if (value == null) return false;
@@ -555,13 +593,17 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        super.onKeyDown(keyCode, event);
+        if (GlobalService.inCall()) return super.onKeyDown(keyCode, event);
+        if (event.getRepeatCount() > 0 && (keyCode == scrOffKey || keyCode == scrOnKey))
+            return super.onKeyDown(keyCode, event);
         if (isExpand) {
             Toast.makeText(this, String.format(Locale.getDefault(), getString(R.string.key_pressed),
                     KeyEvent.keyCodeToString(keyCode).replace("KEYCODE_", ""), keyCode), Toast.LENGTH_SHORT).show();
             return true;
         }
-        if (!isServiceOK) return true;
+        if (!isServiceOK || !sp.getBoolean("volume", false)
+                || (keyCode != scrOffKey && keyCode != scrOnKey))
+            return super.onKeyDown(keyCode, event);
         Switch aSwitch = findViewById(R.id.screenoff_switch);
         if (keyCode == scrOffKey) aSwitch.setChecked(true);
         if (keyCode == scrOnKey) aSwitch.setChecked(false);
