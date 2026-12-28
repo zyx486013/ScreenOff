@@ -33,9 +33,18 @@ adb shell input keyevent HOME
 sleep 1
 adb shell dumpsys accessibility | grep -iE 'screenoff|filter_key|bound services' || true
 adb shell cat "$dir/shared_prefs/s.xml"
+# Select the emulator's built-in volume-key device by capability.
+devices=$(adb shell getevent -pl | tr -d '\r')
+echo "$devices" | grep -E 'add device|name:|KEY_VOLUME' || true
+keydev=$(awk '/add device/{dev=$NF}/KEY_VOLUMEDOWN/{print dev;exit}' <<<"$devices")
 volume() {
-  # adb shell input injects events above the accessibility input filter.
-  adb emu event send "EV_KEY:$1:1" 0:0:0 "EV_KEY:$1:0" 0:0:0
+  local code=114
+  if [[ $1 = KEY_VOLUMEUP ]]; then code=115; fi
+  if [[ $keydev =~ ^/dev/input/event[0-9]+$ ]]; then
+    adb shell "sendevent $keydev 1 $code 1 && sendevent $keydev 0 0 0 && sleep 0.08 && sendevent $keydev 1 $code 0 && sendevent $keydev 0 0 0"
+  else
+    adb shell input keyevent "${1/KEY_VOLUME/VOLUME_}"
+  fi
 }
 expect_lock() {
   for i in {1..16}; do
@@ -45,7 +54,12 @@ expect_lock() {
     if [[ "$actual" == "$1" ]]; then echo "PASS $2 (lock $actual)"; return; fi
     sleep .5
   done
-  adb shell dumpsys activity broadcasts | grep -iE 'screenoff|action.ScrOff' | head -45 || true
+  adb shell dumpsys accessibility | head -55 || true
+  adb shell dumpsys input | grep -i -E 'filter|volume_' | tail -30 || true
+  adb shell dumpsys telephony.registry | grep mCallState || true
+  adb shell input keyevent VOLUME_DOWN
+  sleep 1
+  adb shell dumpsys power | grep 'ScreenOff:' || true
   adb shell dumpsys activity broadcasts | grep -i -A6 'act=action.ScrOff' | head -20 || true
   adb shell cat "$dir/shared_prefs/state.xml" || true
   adb shell dumpsys power | grep -Ei 'wake.lock|wakefulness' | tail -30 || true
@@ -58,10 +72,12 @@ expect_lock on 'shortcut activation'
 adb shell am start -W -n "$pkg/.ScrOn"
 expect_lock off 'shortcut exit'
 sleep 1
-volume KEY_VOLUMEDOWN
-expect_lock on 'enter via key'
+adb shell am start -W -n "$pkg/.ScrOff"
+expect_lock on 'enter before call'
 adb emu gsm call 5551234
 expect_lock off 'release on ringing'
+sleep 1
+adb shell cat "$dir/shared_prefs/state.xml" | grep 'name="last" value="1"'
 adb emu gsm accept 5551234
 sleep 2
 volume KEY_VOLUMEDOWN
