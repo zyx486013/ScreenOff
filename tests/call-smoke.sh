@@ -30,6 +30,12 @@ sleep 4
 adb shell cat /data/local/tmp/screenoff-smoke.log
 adb shell input keyevent HOME
 sleep 1
+adb shell dumpsys accessibility | grep -iE 'screenoff|filter_key|bound services' || true
+adb shell cat "$dir/shared_prefs/s.xml"
+volume() {
+  # adb shell input injects events above the accessibility input filter.
+  adb emu event send "EV_KEY:$1:1" 0:0:0 "EV_KEY:$1:0" 0:0:0
+}
 expect_lock() {
   for i in {1..16}; do
     power=$(adb shell dumpsys power)
@@ -38,28 +44,37 @@ expect_lock() {
     if [[ "$actual" == "$1" ]]; then echo "PASS $2 (lock $actual)"; return; fi
     sleep .5
   done
+  adb shell dumpsys activity broadcasts | grep -iE 'screenoff|phone_state' | head -50 || true
+  adb shell cat "$dir/shared_prefs/state.xml" || true
+  adb shell dumpsys power | grep -Ei 'wake.lock|wakefulness' | tail -30 || true
+  adb shell cat /data/local/tmp/screenoff-smoke.log
   echo "FAIL $2 (expected $1, got $actual)"
   exit 1
 }
-adb shell input keyevent VOLUME_DOWN
+adb shell am start -W -n "$pkg/.ScrOff"
+expect_lock on 'shortcut activation'
+adb shell am start -W -n "$pkg/.ScrOn"
+expect_lock off 'shortcut exit'
+sleep 1
+volume KEY_VOLUMEDOWN
 expect_lock on 'enter via key'
 adb emu gsm call 5551234
 expect_lock off 'release on ringing'
 adb emu gsm accept 5551234
 sleep 2
-adb shell input keyevent VOLUME_DOWN
+volume KEY_VOLUMEDOWN
 sleep 1
 expect_lock off 'pass volume to call'
 adb emu gsm cancel 5551234
 sleep 3
 expect_lock off 'no automatic blackout after hang-up'
-adb shell input keyevent VOLUME_DOWN
+volume KEY_VOLUMEDOWN
 expect_lock on 'first key after hang-up'
 adb emu gsm call 5551234
 expect_lock off 'second incoming call'
 adb emu gsm cancel 5551234
 sleep 3
-adb shell input keyevent VOLUME_DOWN
+volume KEY_VOLUMEDOWN
 expect_lock on 'first key after unanswered call'
-adb shell input keyevent VOLUME_UP
+volume KEY_VOLUMEUP
 expect_lock off 'manual exit'
