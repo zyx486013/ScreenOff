@@ -12,6 +12,24 @@ public class BinderContainer implements Parcelable { // implements Parcelable �
     }
 
 
+    // Framework Binder values survive forwarding through system_server without a
+    // custom parcelable class loader. Keep support for a running older controller.
+    static IBinder fromIntent(android.content.Intent intent) {
+        if (intent == null) return null;
+        try {
+            intent.setExtrasClassLoader(BinderContainer.class.getClassLoader());
+            android.os.Bundle extras = intent.getExtras();
+            if (extras == null) return null;
+            IBinder binder = extras.getBinder("controller");
+            if (binder != null) return binder;
+            BinderContainer old = extras.getParcelable("binder");
+            return old == null ? null : old.getBinder();
+        } catch (RuntimeException invalid) {
+            android.util.Log.w("ScreenOff", "Invalid controller parcel", invalid);
+            return null;
+        }
+    }
+
     public IBinder getBinder() { //用这个函数来取出binder。其他函数都是自动生成的，只有这个函数是我自己写的。足以见得这个函数是多么的重要、多么的有技术含量
         return binder;
     }

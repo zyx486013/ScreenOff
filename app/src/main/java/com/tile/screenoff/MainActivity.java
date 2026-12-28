@@ -83,29 +83,16 @@ public class MainActivity extends Activity {
     private final BroadcastReceiver mBroadcastReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            IBinder binder = null;
-            try {
-                BinderContainer container = getBinderExtra(intent);
-                if (container != null) binder = container.getBinder();
-            } catch (Throwable ignored) {
-            }
+            IBinder binder = BinderContainer.fromIntent(intent);
             // binder 已经失去活性就不必继续解析
             if (binder == null || !binder.pingBinder()) return;
             iScreenOff = IScreenOff.Stub.asInterface(binder);
             try { iScreenOff.attachClient(CLIENT); }
-            catch (RemoteException | RuntimeException stale) { iScreenOff = null; return; }
+            catch (RemoteException | RuntimeException stale) { Log.w(TAG, "Controller attach failed", stale); iScreenOff = null; return; }
             enableScreenOffFunctions();
         }
     };
 
-    @SuppressWarnings("deprecation")
-    private static BinderContainer getBinderExtra(Intent intent) {
-        if (intent == null) return null;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            return intent.getParcelableExtra("binder", BinderContainer.class);
-        }
-        return intent.getParcelableExtra("binder");
-    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

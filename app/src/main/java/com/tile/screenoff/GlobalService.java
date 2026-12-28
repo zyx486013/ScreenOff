@@ -161,10 +161,12 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
             if (action == null) return;
             switch (action) {
                 case ACTION_SEND_BINDER: {
-                    BinderContainer container = getBinderExtra(intent);
-                    if (container == null) break;
-                    IBinder binder = container.getBinder();
-                    if (binder == null || !binder.pingBinder()) break;
+                    IBinder binder = BinderContainer.fromIntent(intent);
+                    if (binder == null || !binder.pingBinder()) {
+                        Log.w(TAG, "No live display controller in broadcast");
+                        break;
+                    }
+                    Log.d(TAG, "Display controller connected");
                     unlinkController();
                     deathRecipient = () -> handler.post(() -> {
                         if (iScreenOff != null && iScreenOff.asBinder() == binder) onBinderLost();
@@ -262,17 +264,6 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         }
     };
 
-    @SuppressWarnings("deprecation")
-    private static BinderContainer getBinderExtra(Intent intent) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                return intent.getParcelableExtra("binder", BinderContainer.class);
-            }
-            return intent.getParcelableExtra("binder");
-        } catch (Throwable t) {
-            return null;
-        }
-    }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent accessibilityEvent) {
@@ -673,6 +664,8 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
     }
 
     void screenOff(boolean off) {
+        if (Log.isLoggable(TAG, Log.DEBUG))
+            Log.d(TAG, "screenOff=" + off + " controller=" + (iScreenOff != null) + " blocked=" + calls.busy());
         if (off && calls.busy()) return;
         IScreenOff api = iScreenOff;
         if (api == null) {
@@ -749,7 +742,9 @@ public class GlobalService extends AccessibilityService implements SharedPrefere
         if (!volume || event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0)
             return super.onKeyEvent(event);
         final int keycode = event.getKeyCode();
-        if ((keycode != scrOffKey && keycode != scrOnKey) || calls.busyForKey())
+        if (keycode != scrOffKey && keycode != scrOnKey) return super.onKeyEvent(event);
+        if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "Shortcut received");
+        if (calls.busyForKey())
             return super.onKeyEvent(event);
         IScreenOff api = iScreenOff;
         if (api == null) return super.onKeyEvent(event);

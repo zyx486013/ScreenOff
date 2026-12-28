@@ -251,10 +251,11 @@ public class ScreenController {
     private static boolean sendBinderToAppByStickyBroadcast() {
         try {
             IBinder binder = new ScreenOffBinder();
-            BinderContainer container = new BinderContainer(binder);
+            Bundle extras = new Bundle();
+            extras.putBinder("controller", binder);
 
             binderIntent = new Intent(ACTION_SEND_BINDER);
-            binderIntent.putExtra("binder", container);
+            binderIntent.putExtras(extras);
 
             activityManager = getActivityManager();
             if (activityManager == null) {

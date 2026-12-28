@@ -6,7 +6,8 @@ test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
 adb root
 adb wait-for-device
 test "$(adb shell id -u | tr -d '\r')" = 0
-trap 'adb emu gsm cancel 5551234 >/dev/null || true; adb logcat -d -s ScreenOff AndroidRuntime; adb shell dumpsys power | grep -i ScreenOff || true' EXIT
+trap 'adb emu gsm cancel 5551234 >/dev/null || true; adb logcat -d -s ScreenOff AndroidRuntime Parcel Bundle; adb shell dumpsys power | grep -i ScreenOff || true' EXIT
+adb shell setprop log.tag.ScreenOff DEBUG
 adb shell am force-stop "$pkg"
 adb shell pm grant "$pkg" android.permission.READ_PHONE_STATE
 dir=/data/user/0/$pkg
@@ -44,7 +45,8 @@ expect_lock() {
     if [[ "$actual" == "$1" ]]; then echo "PASS $2 (lock $actual)"; return; fi
     sleep .5
   done
-  adb shell dumpsys activity broadcasts | grep -iE 'screenoff|phone_state' | head -50 || true
+  adb shell dumpsys activity broadcasts | grep -iE 'screenoff|action.ScrOff' | head -45 || true
+  adb shell dumpsys activity broadcasts | grep -i -A6 'act=action.ScrOff' | head -20 || true
   adb shell cat "$dir/shared_prefs/state.xml" || true
   adb shell dumpsys power | grep -Ei 'wake.lock|wakefulness' | tail -30 || true
   adb shell cat /data/local/tmp/screenoff-smoke.log

@@ -40,7 +40,7 @@ public abstract class ScreenToggleActivity extends Activity {
     }
 
     private Intent stateIntent() {
-        return new Intent(action()).putExtra("state", targetState());
+        return new Intent(action()).setPackage(getPackageName()).putExtra("state", targetState());
     }
 
     private void sendState() {
